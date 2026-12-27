@@ -1,28 +1,25 @@
 # JS Visualizer
 
-See what JavaScript really does, one step at a time. Guess the output, then watch the variables, callbacks and console.
+Run JavaScript one step at a time. Watch memory, scope, the call stack, timers and both queues, with the reason for every step in English or Telugu.
 
-Plain HTML, CSS and JavaScript. No build step: open `index.html`.
+Live: https://sadhashivamp.github.io/js-visualizer/
 
-## Problems
+Plain HTML, CSS and JavaScript with no build step: open `index.html`.
 
-1. Loop + `setTimeout`: why `var` prints 3, 3, 3 and `let` prints 0, 1, 2
+## How it works
+
+- `js/engine.js`: a small JavaScript interpreter. It runs any code you type and saves a picture after each step.
+- `js/explain.js`: the sentence for each kind of step.
+- `js/app.js`: the editor, panels, quiz and controls.
+- `js/problems/`: one file per problem.
+- `js/vendor/acorn.js`: the parser ([acorn](https://github.com/acornjs/acorn), MIT).
+
+Not supported yet: `class`, generators, labels, modules, `fetch` and the DOM. Timers use a pretend clock, so nobody waits for real milliseconds.
 
 ## Add a problem
 
-1. Create `js/lessons/02-your-problem.js` and call `JSV.add({ id, name, title, versions, notes })`.
-2. Add its `<script>` line in `index.html`, before `player.js`.
-3. Run `node test/check.js`. It runs the real code and checks that the animation prints the same output.
+1. Create `js/problems/002-your-problem.js` and call `JSV.add({...})`. The format is in `js/problems/index.js`.
+2. Add its `<script>` line in `index.html`.
+3. Run `node test/check.js`. It compares real JavaScript, the engine and your `expectedOutput`.
 
-Each version has `code` (array of lines), `guesses`, `answer` and `steps()`. A step is one picture:
-
-```js
-{
-  line: 1, mark: "i++",          // highlighted line, and the part of it
-  say: "What is happening",
-  hit: "i0",                     // id of the board to flash
-  boards: [{ id: "i0", name: "i", value: 1, old: [0], note: "shared" }],
-  friends: [{ n: 0, holds: ["i0"], state: "wait", said: "" }], // wait, run or done
-  log: ["done"]                  // console so far
-}
-```
+You write only the code and the notes. The steps come from the engine.
