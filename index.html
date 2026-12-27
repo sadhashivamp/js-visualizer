@@ -7,12 +7,13 @@
 <meta name="description" content="Run JavaScript one step at a time. Watch memory, scope, the call stack and the event loop, with a reason for every step.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23f7df1e'/><path d='M8 8h16v10H8zM12 18v7M20 18v7' fill='none' stroke='black' stroke-width='3'/></svg>">
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Lexend:wght@400;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css">
+<link rel="stylesheet" href="css/style.css?v=3">
 </head>
 <body>
 <header>
   <b>JS Visualizer</b>
-  <label class="grow"><span class="sr">Problem</span><select id="problem"></select></label>
+  <button id="open" aria-haspopup="dialog"></button>
+  <div id="move"><button id="prev">Previous</button><button id="skip">Next</button></div>
   <div id="lang" role="group" aria-label="Explanation language"><button id="lang-en" data-l="0">English</button><button id="lang-te" data-l="1">Telugu</button></div>
 </header>
 <main>
@@ -33,6 +34,11 @@
   </div>
   <div id="notes"></div>
 </main>
+<dialog id="all" aria-label="All problems">
+  <div id="top"><b id="stats"></b><button id="close">Close</button></div>
+  <div id="filters" role="group" aria-label="Show"></div>
+  <div id="list"></div>
+</dialog>
 <div id="dock">
   <div id="bar"><i></i></div>
   <div id="say" aria-live="polite"></div>
@@ -42,12 +48,16 @@
     <span id="count"></span>
   </div>
 </div>
-<script src="js/vendor/acorn.js"></script>
-<script src="js/engine.js"></script>
-<script src="js/explain.js"></script>
-<script src="js/problems/index.js"></script>
-<!-- Add one line here for every new problem -->
-<script src="js/problems/001-loop-settimeout.js"></script>
-<script src="js/app.js"></script>
+<script src="js/vendor/acorn.js?v=3"></script>
+<script src="js/engine.js?v=3"></script>
+<script src="js/explain.js?v=3"></script>
+<script src="js/problems/index.js?v=3"></script>
+<script src="js/problems/scope.js?v=3"></script>
+<script src="js/problems/closures.js?v=3"></script>
+<script src="js/problems/this.js?v=3"></script>
+<script src="js/problems/async.js?v=3"></script>
+<script src="js/problems/data.js?v=3"></script>
+<script src="js/problems/build.js?v=3"></script>
+<script src="js/app.js?v=3"></script>
 </body>
 </html>

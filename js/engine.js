@@ -48,6 +48,7 @@
     function read(env, name) {
       const s = find(env, name);
       if (!s) {
+        if (name === "arguments") { let f = env; while (f && !f.args) f = f.parent; if (f) return f.args; }
         if (Object.hasOwn(builtins, name)) return builtins[name];
         throw new ReferenceError(`${name} is not defined`);
       }
@@ -80,6 +81,7 @@
     function hoistBlock(body, env) {
       for (const n of body) {
         if (n.type === "FunctionDeclaration") put(env, n.id.name, makeFn(n, env), "function");
+        if (n.type === "ClassDeclaration") { put(env, n.id.name, undefined, "class"); env.vars.get(n.id.name).tdz = true; }
         if (n.type === "VariableDeclaration" && n.kind !== "var")
           for (const d of n.declarations) for (const x of names(d.id)) { put(env, x, undefined, n.kind); env.vars.get(x).tdz = true; }
       }
@@ -124,11 +126,17 @@
       [...timers, ...tasks, ...micro].forEach(j => { value(j.fn, 0); if (j.env) scope(j.env); });
       scope(globalScope);
       for (let s = stack.length ? stack[stack.length - 1].env : null; s; s = s.parent) active.add(s);
-      return [...seen].filter(s => s.vars.size).sort((a, b) => a.id - b.id).slice(-12).map(s => ({
+      return [...seen].filter(s => s.vars.size && s.kind !== "class").sort((a, b) => a.id - b.id).slice(-12).map(s => ({
         id: s.id, label: s.label, kind: s.kind, active: active.has(s),
-        vars: [...s.vars].map(([name, v]) => ({ name, kind: v.kind, value: v.tdz ? "not ready" : short(fmt(v.value, true), 60), tdz: v.tdz, old: v.old.slice(-4) })),
+        vars: [...s.vars].map(([name, v]) => ({ name, kind: v.kind, value: v.tdz ? "not ready" : short(fmt(v.value, true), 60), tdz: v.tdz, old: v.old.slice(-4), refs: pointers(v.value) })),
       }));
     }
+    // Which boxes point at the very same object? Also looks one level inside.
+    const refs = new WeakMap();
+    let refCount = 0;
+    const refId = o => { if (!refs.has(o)) refs.set(o, ++refCount); return refs.get(o); };
+    const plainObj = v => v && typeof v === "object" && v !== win && !(v instanceof Pact) && !(v instanceof Error);
+    const pointers = v => plainObj(v) ? [["", refId(v)], ...Object.keys(v).filter(k => plainObj(Object.getOwnPropertyDescriptor(v, k).value)).slice(0, 5).map(k => [k, refId(v[k])])] : [];
     const job = j => ({ id: j.id, label: j.label, ms: j.ms, holds: holds(j.fn) });
     function step(key, data = {}, node = cur, hit = null) {
       if (mute) return;
@@ -151,16 +159,90 @@
       Object.defineProperty(f, "name", { value: node.id ? node.id.name : name || "", configurable: true });
       Object.defineProperty(f, "length", { value: node.params.findIndex(p => p.type !== "Identifier") < 0 ? node.params.length : node.params.findIndex(p => p.type !== "Identifier"), configurable: true });
       if (node.type === "FunctionExpression" && node.id) { env = newScope(env, "function", node.id.name + "()"); put(env, node.id.name, f, "function"); }
-      if (node.generator) throw new Unsupported("Generator functions (function*) are not supported yet.", node);
-      meta.set(f, { node, env });
+      if (node.generator && node.async) throw new Unsupported("Async generators are not supported yet.", node);
+      const own = node.body.type === "BlockStatement" && node.body.body[0] && node.body.body[0].directive === "use strict";
+      meta.set(f, { node, env, strict: own || isStrict(env) });
       return f;
     }
+    const isStrict = env => { while (env) { if (env.strict) return true; env = env.fn ? env.parent && !meta.get(env.fn).strict ? env.parent : { strict: true } : env.parent; } return false; };
+    const owner = env => { while (env && !("self" in env)) env = env.parent; return env; };
+    function makeGenerator(frame, gen) {
+      let ended = false;
+      const go = how => v => {
+        if (ended && how === "next") return { value: undefined, done: true };
+        stack.push(frame);
+        try {
+          step("genNext", { name: frame.name });
+          const r = gen[how](v);
+          ended = r.done;
+          if (!r.done) step("yield", { name: frame.name, value: fmt(r.value.v, true) }, r.value.node);
+          return { value: r.done ? r.value : r.value.v, done: r.done };
+        } catch (e) { ended = true; throw e; } finally { stack.pop(); }
+      };
+      return Object.create({ next: go("next"), return: go("return"), throw: go("throw"), [Symbol.iterator]() { return this; } });
+    }
+
+    // ---------- classes ----------
+    function* makeClass(n, env, name) {
+      const scope = newScope(env, "class", n.id ? n.id.name : "class");
+      const Parent = n.superClass ? yield* ev(n.superClass, env) : null;
+      if (Parent && typeof Parent !== "function") throw new TypeError(`Class extends value ${fmt(Parent)} is not a constructor or null`);
+      const ctor = n.body.body.find(m => m.kind === "constructor");
+      const empty = { type: "FunctionExpression", params: [], body: { type: "BlockStatement", body: [] }, start: n.start, end: n.end, loc: n.loc };
+      const C = makeFn(ctor ? ctor.value : empty, scope, n.id ? n.id.name : name);
+      Object.assign(meta.get(C), { cls: true, strict: true, parent: Parent, auto: !ctor, fields: [], scope });
+      if (Parent) { Object.setPrototypeOf(C, Parent); Object.setPrototypeOf(C.prototype, Parent.prototype); }
+      if (n.id) put(scope, n.id.name, C, "class");
+      const later = [];
+      for (const m of n.body.body) {
+        if (m === ctor) continue;
+        if (m.type === "StaticBlock") throw new Unsupported("Static blocks are not supported yet.", m);
+        const home = m.static ? C : C.prototype, k = m.key.type === "PrivateIdentifier" ? "#" + m.key.name : yield* key(m, env);
+        if (m.type === "PropertyDefinition") { (m.static ? later : meta.get(C).fields).push([k, m.value]); continue; }
+        const f = makeFn(m.value, scope, String(k));
+        Object.assign(meta.get(f), { strict: true, home });
+        Object.defineProperty(home, k, m.kind === "method" ? { value: f, writable: true, configurable: true } : { [m.kind]: f, configurable: true });
+      }
+      yield* fields(C, C, later);
+      return C;
+    }
+    function* fields(C, o, list) {
+      const s = newScope(meta.get(C).scope, "function", C.name);
+      s.self = o; s.fn = C;
+      for (const [k, v] of list) Object.defineProperty(o, k, { value: v ? yield* ev(v, s, String(k)) : undefined, writable: true, configurable: true, enumerable: String(k)[0] !== "#" });
+    }
+    function* construct(F, args, target) {
+      const m = meta.get(F);
+      if (!m) return Reflect.construct(F, args, target);
+      if (m.cls && m.parent) {
+        if (m.auto) { const o = yield* construct(m.parent, args, target); yield* fields(F, o, m.fields); return o; }
+        const made = { target, o: null };
+        const r = yield* callFn(F, NOTYET, args, made);
+        if (r && typeof r === "object") return r;
+        if (!made.o) throw new ReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+        return made.o;
+      }
+      const o = Object.create(target.prototype);
+      if (m.cls) yield* fields(F, o, m.fields);
+      const r = yield* callFn(F, o, args, { target, o });
+      return r && typeof r === "object" ? r : o;
+    }
+    const NOTYET = Symbol("this is not ready");
+    function self(env) {
+      const s = owner(env);
+      if (s && s.self === NOTYET) throw new ReferenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+      return s ? s.self : win;
+    }
     const label = f => meta.has(f) && !f.name ? short(text(meta.get(f).node)) : `${f.name || "function"}()`;
-    function* callFn(f, self, args) {
-      const { node, env } = meta.get(f);
+    function* callFn(f, self, args, made) {
+      const { node, env, cls, strict } = meta.get(f);
+      if (cls && !made) throw new TypeError(`Class constructor ${f.name} cannot be invoked without 'new'`);
       if (stack.length > MAX_DEPTH) throw new RangeError("Maximum call stack size exceeded");
       const scope = newScope(env, "function", f.name ? f.name + "()" : "callback");
-      if (node.type !== "ArrowFunctionExpression") { scope.self = self === undefined || self === null ? win : self; scope.args = args; }
+      if (node.type !== "ArrowFunctionExpression") { 
+        scope.self = !strict && (self === undefined || self === null) ? win : self;
+        scope.args = (function () { return arguments; })(...args); scope.fn = f; scope.made = made;
+      }
       const frame = { label: label(f), env: scope, name: label(f) };
       const wasQuiet = quiet; quiet = false;
       const body = function* () {
@@ -179,6 +261,7 @@
         return r && r.t === "ret" ? r.v : undefined;
       };
       const enter = () => { if (!wasQuiet) step("call", { name: frame.name, args: args.length && node.params.length ? args.slice(0, node.params.length).map(a => short(fmt(a, true), 24)).join(", ") : "" }); };
+      if (node.generator) return makeGenerator(frame, body());
       if (node.async) {
         const p = new Pact(), gen = body();
         let first = true;
@@ -250,7 +333,7 @@
         };
         const fn = [f, g].find(h => typeof h === "function" && meta.has(h));
         const used = this.state === "rejected" ? g : f;
-        const name = typeof used === "function" && meta.has(used) ? label(used) : fn && this.state === "pending" ? label(fn) : "pass the value on";
+        const name = typeof used === "function" && hidden !== HIDDEN ? label(used) : fn && this.state === "pending" ? label(fn) : "pass the value on";
         react(this, { ok: wrap(f, v => settle(next, "fulfilled", v)), bad: wrap(g, e => settle(next, "rejected", e)), label: name, fn });
         if (hidden !== HIDDEN) step(this.state === "pending" ? "thenWait" : "queueMicro", { name });
         return next;
@@ -284,11 +367,12 @@
     const print = level => (...args) => {
       const value = args.map(a => fmt(a)).join(" ");
       const seen = new Set(), reads = [];
-      for (const a of cur.arguments || []) if (a.type === "Identifier" && !seen.has(a.name)) {
+      const given = cur && cur.type === "CallExpression" && /^console\./.test(text(cur)) ? cur.arguments : [];
+      for (const a of given) if (a.type === "Identifier" && !seen.has(a.name)) {
         const s = find(curEnv, a.name); seen.add(a.name);
         if (s) reads.push(`${a.name} (${s.label}) = ${short(fmt(s.vars.get(a.name).value, true), 30)}`);
       }
-      const id = cur.arguments && cur.arguments.find(a => a.type === "Identifier" && find(curEnv, a.name));
+      const id = given.find(a => a.type === "Identifier" && find(curEnv, a.name));
       log.push({ text: value, level });
       stack.push({ label: short(`console.${level}(${args.map(a => fmt(a, true)).join(", ")})`), env: stack.length ? stack[stack.length - 1].env : null });
       try { step("log", { value: value || "an empty line", reads: reads.join(", ") }, cur, id ? [find(curEnv, id.name).id, id.name] : null); } finally { stack.pop(); }
@@ -304,11 +388,18 @@
     const clear = id => {
       for (const l of [timers, tasks]) { const i = l.findIndex(t => t.id === id); if (i >= 0) { l.splice(i, 1); step("clear"); } }
     };
+    // The pretend clock also drives Date, so throttle and "how long did it take" code work.
+    const began = Date.now();
+    class Time extends Date { constructor(...a) { if (a.length) super(...a); else super(began + clock); } static now() { return began + clock; } }
+    Object.defineProperty(Time, "name", { value: "Date" });
+    const Fn = function () { throw new Unsupported("Function(...) is not supported here.", cur); };
+    Fn.prototype = Function.prototype;
     const builtins = {
-      undefined, NaN, Infinity, Math, JSON, Object, Array, String, Number, Boolean, Date, Map, Set, WeakMap, WeakSet, Symbol, RegExp, BigInt, Reflect,
+      Function: Fn,
+      undefined, NaN, Infinity, Math, JSON, Object, Array, String, Number, Boolean, Date: Time, performance: { now: () => clock }, structuredClone: v => globalThis.structuredClone(v), Map, Set, WeakMap, WeakSet, Symbol, RegExp, BigInt, Reflect,
       Error, TypeError, RangeError, ReferenceError, SyntaxError, parseInt, parseFloat, isNaN, isFinite,
       Promise: Pact, window: win, globalThis: win,
-      console: Object.fromEntries(["log", "info", "warn", "error", "debug"].map(k => [k, print(k)])),
+      console: Object.fromEntries(["log", "info", "warn", "error", "debug"].map(k => [k, Object.defineProperty(print(k), "name", { value: k })])),
       setTimeout: timer(false), setInterval: timer(true), clearTimeout: clear, clearInterval: clear,
       queueMicrotask: fn => { micro.push({ id: ++ids, label: label(fn), fn, run: () => { quiet = meta.has(fn); fn(); } }); step("queueMicro", { name: label(fn) }); },
     };
@@ -327,9 +418,11 @@
         added.push([o, k]);
       }
       if (o === null || o === undefined) throw new TypeError(`Cannot set properties of ${o} (setting '${String(k)}')`);
-      if (typeof o === "object" || typeof o === "function") Reflect.set(o, k, v);   // like sloppy mode: a frozen object ignores it
+      if (typeof o === "object" || typeof o === "function") {
+        if (!Reflect.set(o, k, v) && isStrict(stack.length ? stack[stack.length - 1].env : null)) throw new TypeError(Object.hasOwn(o, k) ? `Cannot assign to read only property '${String(k)}' of object '#<Object>'` : `Cannot add property ${String(k)}, object is not extensible`);
+      }
     }
-    function* key(n, env) { return n.computed ? yield* ev(n.property || n.key, env) : (n.property || n.key).name ?? (n.property || n.key).value; }
+    function* key(n, env) { if (n.property && n.property.type === "PrivateIdentifier") return "#" + n.property.name; return n.computed ? yield* ev(n.property || n.key, env) : (n.property || n.key).name ?? (n.property || n.key).value; }
 
     // ---------- patterns: let { a, b = 2 } = obj ----------
     function* bind(p, v, env, kind) {
@@ -385,7 +478,13 @@
           for (let i = 0; i < n.expressions.length; i++) s += `${yield* ev(n.expressions[i], env)}` + n.quasis[i + 1].value.cooked;
           return s;
         }
-        case "ThisExpression": { let s = env; while (s && !("self" in s)) s = s.parent; return s ? s.self : win; }
+        case "ThisExpression": return self(env);
+        case "ClassExpression": return yield* makeClass(n, env, name);
+        case "YieldExpression": {
+          if (!n.delegate) return yield { v: n.argument ? yield* ev(n.argument, env) : undefined, node: n };
+          for (const v of yield* ev(n.argument, env)) yield { v, node: n };
+          return;
+        }
         case "ArrayExpression": return yield* many(n.elements, env);
         case "ObjectExpression": {
           const o = {};
@@ -439,31 +538,39 @@
         }
         case "ChainExpression": { const v = yield* ev(n.expression, env); return v === SKIP ? undefined : v; }
         case "MemberExpression": {
+          if (n.object.type === "Super") { const fn = owner(env).fn, m = meta.get(fn), k = yield* key(n, env); return Reflect.get(Object.getPrototypeOf(m.home || fn.prototype), k, self(env)); }
           const o = yield* ev(n.object, env);
           if (o === SKIP || n.optional && (o === null || o === undefined)) return SKIP;
           return get(o, yield* key(n, env));
         }
         case "CallExpression": {
-          let self, f;
-          if (n.callee.type === "MemberExpression") {
-            self = yield* ev(n.callee.object, env);
-            if (self === SKIP || n.callee.optional && (self === null || self === undefined)) return SKIP;
-            f = get(self, yield* key(n.callee, env));
+          let me, f;
+          if (n.callee.type === "Super") {
+            const s = owner(env), args = yield* many(n.arguments, env);
+            cur = n; curEnv = env;
+            s.self = s.made.o = yield* construct(meta.get(s.fn).parent, args, s.made.target);
+            yield* fields(s.fn, s.self, meta.get(s.fn).fields);
+            return;
+          }
+          if (n.callee.type === "MemberExpression" && n.callee.object.type === "Super") {
+            me = self(env); f = yield* ev(n.callee, env);
+          } else if (n.callee.type === "MemberExpression") {
+            me = yield* ev(n.callee.object, env);
+            if (me === SKIP || n.callee.optional && (me === null || me === undefined)) return SKIP;
+            f = get(me, yield* key(n.callee, env));
           } else f = yield* ev(n.callee, env);
           if (f === SKIP || n.optional && (f === null || f === undefined)) return SKIP;
-          return yield* invoke(f, self, yield* many(n.arguments, env), n, env);
+          return yield* invoke(f, me, yield* many(n.arguments, env), n, env);
         }
         case "NewExpression": {
           const f = yield* ev(n.callee, env), args = yield* many(n.arguments, env);
           if (typeof f !== "function" || meta.has(f) && meta.get(f).node.type === "ArrowFunctionExpression") throw new TypeError(`${text(n.callee)} is not a constructor`);
           cur = n; curEnv = env;
-          if (!meta.has(f)) return Reflect.construct(f, args);
-          const o = Object.create(f.prototype), r = yield* callFn(f, o, args);
-          return r && typeof r === "object" ? r : o;
+          return yield* construct(f, args, f);
         }
         case "AwaitExpression": return yield { v: yield* ev(n.argument, env), node: n };
       }
-      throw new Unsupported(`${{ ClassExpression: "class", TaggedTemplateExpression: "Tagged templates", YieldExpression: "yield" }[n.type] || n.type} is not supported yet.`, n);
+      throw new Unsupported(`${{ TaggedTemplateExpression: "Tagged templates" }[n.type] || n.type} is not supported yet.`, n);
     }
     const assigned = (n, name, { old, scope }, v) => step("assign", { name, old, value: short(fmt(v, true), 60), scope: scope.label }, n, [scope.id, name]);
 
@@ -506,6 +613,12 @@
         case "ExpressionStatement": yield* ev(n.expression, env); return;
         case "VariableDeclaration": return yield* declare(n, env);
         case "BlockStatement": return yield* block(n.body, env);
+        case "ClassDeclaration": {
+          const C = yield* makeClass(n, env);
+          yield* bind(n.id, C, env, "class");
+          step("declare", { kind: "class", name: n.id.name, value: fmt(C), scope: find(env, n.id.name).label }, n.id, [find(env, n.id.name).id, n.id.name]);
+          return;
+        }
         case "IfStatement": return (yield* test(n.test, env, false)) ? yield* bodyOf(n.consequent, env) : n.alternate ? yield* bodyOf(n.alternate, env) : undefined;
         case "ReturnStatement": {
           const v = n.argument ? yield* ev(n.argument, env) : undefined;
@@ -609,7 +722,7 @@
           return r && r.t === "brk" ? undefined : r;
         }
       }
-      throw new Unsupported(`${{ ClassDeclaration: "class", LabeledStatement: "Labels" }[n.type] || n.type} is not supported yet.`, n);
+      throw new Unsupported(`${{ LabeledStatement: "Labels" }[n.type] || n.type} is not supported yet.`, n);
     }
 
     // ---------- the main code, then the event loop ----------
@@ -637,6 +750,7 @@
       const main = { label: "main code", env: globalScope, name: "main code" };
       stack.push(main);
       hoistVars(ast.body, globalScope);
+      if (ast.body[0] && ast.body[0].directive === "use strict") globalScope.strict = true;
       hoistBlock(ast.body, globalScope);
       step("start", { names: [...globalScope.vars.keys()].join(", ") }, null);
       try { list(ast.body, globalScope).next(); stack.length = 0; }
@@ -663,7 +777,7 @@
         step("task", {});
         stack.pop();
         quiet = meta.has(t.fn);
-        try { t.fn(...t.args); } catch (e) { fail(e, false); }
+        try { Reflect.apply(t.fn, undefined, t.args); } catch (e) { fail(e, false); }
         drain();
       }
       phase = "idle"; cur = null;
